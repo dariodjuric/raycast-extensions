@@ -46,6 +46,18 @@
       "description": "When enabled, the extension will open the browser from which the bookmark originated, instead of your default browser.",
       "default": true,
       "required": false
+    },
+    {
+      "type": "dropdown",
+      "name": "searchMode",
+      "title": "Search Mode",
+      "description": "Fuzzy uses approximate matching (default). Exact Match requires all query words to appear as substrings in the bookmark title, domain, or folder.",
+      "required": false,
+      "default": "fuzzy",
+      "data": [
+        { "title": "Fuzzy", "value": "fuzzy" },
+        { "title": "Exact Match", "value": "exact" }
+      ]
     }
   ],
   "commands": [

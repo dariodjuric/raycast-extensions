@@ -67,7 +67,8 @@ type Folder = {
 export default function Command() {
   const { data: availableBrowsers } = useAvailableBrowsers();
 
-  const { showDomain, openBookmarkBrowser } = getPreferenceValues<Preferences>();
+  const { showDomain, openBookmarkBrowser, searchMode } = getPreferenceValues<Preferences>();
+  const useExactMatch = searchMode === "exact";
 
   const {
     data: storedBrowsers,
@@ -329,6 +330,9 @@ export default function Command() {
   }, [bookmarks, selectedFolderId, folders]);
 
   const fuse = useMemo(() => {
+    if (useExactMatch) {
+      return null;
+    }
     return new Fuse(folderBookmarks, {
       keys: [
         { name: "title", weight: 3 },
@@ -339,16 +343,56 @@ export default function Command() {
       includeScore: true,
       ignoreLocation: true,
     });
-  }, [folderBookmarks]);
+  }, [folderBookmarks, useExactMatch]);
 
   // Limit display to 100 bookmarks to avoid heap memory errors
-  // Use custom filtering instead of native filtering
   const filteredBookmarks = useMemo(() => {
     if (query === "") {
       return folderBookmarks;
     }
 
-    const searchResults = fuse.search(query);
+    if (useExactMatch) {
+      const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const normalizedQuery = query.toLowerCase().trim();
+
+      return folderBookmarks
+        .filter((item) => {
+          const titleLower = item.title.toLowerCase();
+          const domainLower = item.domain.toLowerCase();
+          const folderLower = item.folder.toLowerCase();
+          return words.every(
+            (word) => titleLower.includes(word) || domainLower.includes(word) || folderLower.includes(word),
+          );
+        })
+        .sort((a, b) => {
+          // Primary: query-specific frecency (higher first)
+          const aQueryFrecency = frecencies[`q:${normalizedQuery}::${a.id}`]?.frecency ?? 0;
+          const bQueryFrecency = frecencies[`q:${normalizedQuery}::${b.id}`]?.frecency ?? 0;
+          if (aQueryFrecency !== bQueryFrecency) {
+            return bQueryFrecency - aQueryFrecency;
+          }
+
+          // Secondary: global frecency
+          const aFrecency = a.bookmarkFrecency?.frecency ?? 0;
+          const bFrecency = b.bookmarkFrecency?.frecency ?? 0;
+          if (aFrecency !== bFrecency) {
+            return bFrecency - aFrecency;
+          }
+
+          // Tertiary: prefer title matches over domain/folder-only matches
+          const aInTitle = words.every((w) => a.title.toLowerCase().includes(w));
+          const bInTitle = words.every((w) => b.title.toLowerCase().includes(w));
+          if (aInTitle !== bInTitle) {
+            return aInTitle ? -1 : 1;
+          }
+
+          // Quaternary: alphabetical
+          return a.title.localeCompare(b.title);
+        });
+    }
+
+    // Fuzzy mode (default): use Fuse.js
+    const searchResults = fuse!.search(query);
 
     return searchResults
       .sort((a, b) => {
@@ -362,7 +406,7 @@ export default function Command() {
           return 1;
         }
 
-        // If both frecencies are defined,put the one with the higher frecency first
+        // If both frecencies are defined, put the one with the higher frecency first
         if (a.item.bookmarkFrecency && b.item.bookmarkFrecency) {
           return b.item.bookmarkFrecency.frecency - a.item.bookmarkFrecency.frecency;
         }
@@ -371,7 +415,7 @@ export default function Command() {
         return (a.score || 1) - (b.score || 1);
       })
       .map((result) => result.item);
-  }, [folderBookmarks, fuse, query]);
+  }, [folderBookmarks, fuse, query, useExactMatch, frecencies]);
 
   const filteredFolders = useMemo(() => {
     return folders.filter((item) => {
@@ -461,24 +505,31 @@ export default function Command() {
     }
   }
 
-  async function updateFrecency(item: { id: string; title: string; url: string; folder: string }) {
-    const frecency = frecencies[item.id];
+  async function updateFrecency(item: { id: string; title: string; url: string; folder: string }, currentQuery: string) {
+    const updated = { ...frecencies, [item.id]: getBookmarkFrecency(frecencies[item.id]) };
 
-    await LocalStorage.setItem(
-      "frecencies",
-      JSON.stringify({
-        ...frecencies,
-        [item.id]: getBookmarkFrecency(frecency),
-      }),
-    );
+    const normalizedQuery = currentQuery.toLowerCase().trim();
+    if (normalizedQuery) {
+      const queryKey = `q:${normalizedQuery}::${item.id}`;
+      updated[queryKey] = getBookmarkFrecency(frecencies[queryKey]);
+    }
 
+    await LocalStorage.setItem("frecencies", JSON.stringify(updated));
     mutateFrecencies();
   }
 
-  async function removeFrecency(item: { id: string; title: string; url: string; folder: string }) {
+  async function removeFrecency(item: { id: string; title: string; url: string; folder: string }, currentQuery: string) {
     try {
-      delete frecencies[item.id];
-      await LocalStorage.setItem("frecencies", JSON.stringify(frecencies));
+      const updated = { ...frecencies };
+      const normalizedQuery = currentQuery.toLowerCase().trim();
+
+      if (normalizedQuery) {
+        delete updated[`q:${normalizedQuery}::${item.id}`];
+      } else {
+        delete updated[item.id];
+      }
+
+      await LocalStorage.setItem("frecencies", JSON.stringify(updated));
       await showToast({ style: Toast.Style.Success, title: "Reset bookmark's ranking" });
       mutateFrecencies();
     } catch {
@@ -497,6 +548,7 @@ export default function Command() {
 
   return (
     <List
+      filtering={false}
       isLoading={
         isLoadingBrowsers ||
         isLoadingFrecencies ||
@@ -561,23 +613,23 @@ export default function Command() {
                   <Action
                     title="Open in Browser"
                     onAction={async () => {
+                      await updateFrecency(item, query);
                       await open(item.url, browserBundleToApp(item.browser));
-                      await updateFrecency(item);
                     }}
                   />
                 ) : (
                   <Action
                     title="Open in Browser"
                     onAction={async () => {
+                      await updateFrecency(item, query);
                       await open(item.url);
-                      await updateFrecency(item);
                     }}
                   />
                 )}
 
-                <Action.CopyToClipboard title="Copy Link" content={item.url} onCopy={() => updateFrecency(item)} />
+                <Action.CopyToClipboard title="Copy Link" content={item.url} onCopy={() => updateFrecency(item, query)} />
 
-                <Action title="Reset Ranking" icon={Icon.ArrowCounterClockwise} onAction={() => removeFrecency(item)} />
+                <Action title="Reset Ranking" icon={Icon.ArrowCounterClockwise} onAction={() => removeFrecency(item, query)} />
 
                 <ActionPanel.Section>
                   {availableBrowsers && availableBrowsers.length > 1 ? (
